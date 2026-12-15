@@ -84,7 +84,7 @@ function applyQuality() {
     const rt = new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType, samples: q.msaa });
     composer = new EffectComposer(renderer, rt);
     composer.addPass(new RenderPass(scene, camera));
-    bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), 0.6, 0.55, 0.82);
+    bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), 0.55, 0.5, 0.97);
     composer.addPass(bloom);
     composer.addPass(new OutputPass());
   }
@@ -531,11 +531,9 @@ function buildStage(idx) {
 
   // 玉
   const ballG = new THREE.Group(); stageG.add(ballG);
-  const ballM = new THREE.Mesh(new THREE.SphereGeometry(BALL_R, 64, 40), M.chrome); ballM.castShadow = true; ballM.receiveShadow = false;
-  const b1 = new THREE.Mesh(new THREE.TorusGeometry(BALL_R * 0.995, 0.028, 10, 64), M.brass);
-  const b2 = b1.clone(); b2.rotation.y = Math.PI / 2;
-  const b3 = new THREE.Mesh(new THREE.TorusGeometry(BALL_R * 0.995, 0.02, 8, 64), M.copper); b3.rotation.x = Math.PI / 2;
-  ballG.add(ballM, b1, b2, b3); dispose.push(ballM.geometry, b1.geometry, b3.geometry);
+  // 帯は細いトーラスをやめてテクスチャに焼き込む（細い形状と強すぎる映り込みがチカチカの元）
+  const ballM = new THREE.Mesh(new THREE.SphereGeometry(BALL_R, 64, 48), ballMaterial()); ballM.castShadow = true; ballM.receiveShadow = false;
+  ballG.add(ballM); dispose.push(ballM.geometry);
   // 接地の柔らかい影（落ちている時の目印にもなる）
 
   // 遠くの作業台
@@ -564,8 +562,60 @@ function syncVisuals(dt, t) {
   vis.ballG.quaternion.copy(game.ball.quaternion);
   // 近いランタンに灯りを付ける
   const bp = game.ball.position;
-  const sorted = vis.lampLights.map(g => [g, (g.position.x - bp.x) ** 2 + (g.position.z - bp.z) ** 2]).sort((a, b) => a[1] - b[1]);
-  vis.plights.forEach((l, i) => { const g = sorted[i][0]; l.position.set(g.position.x, g.position.y + 2.45, g.position.z); l.intensity = 14 * (0.92 + 0.08 * Math.sin(t * 9 + i * 2)); });
+  // 灯りの付け替えはパッと切り替えず、ふわっと消してから付け直す（点滅防止）
+  const want = vis.lampLights.map(g => [g, (g.position.x - bp.x) ** 2 + (g.position.z - bp.z) ** 2]).sort((a, b) => a[1] - b[1]).slice(0, vis.plights.length).map(a => a[0]);
+  const used = new Set(vis.plights.map(l => l.userData.lamp).filter(Boolean));
+  const fade = Math.min(1, dt * 3);
+  vis.plights.forEach((l, i) => {
+    const u = l.userData;
+    if (u.lamp && !want.includes(u.lamp)) {
+      u.k = Math.max(0, (u.k || 0) - fade);
+      if (u.k <= 0) { used.delete(u.lamp); u.lamp = null; }
+    }
+    if (!u.lamp) { const g = want.find(x => !used.has(x)); if (g) { u.lamp = g; u.k = 0; used.add(g); } }
+    else if (want.includes(u.lamp)) u.k = Math.min(1, (u.k || 0) + fade);
+    const g = u.lamp;
+    if (g) l.position.set(g.position.x, g.position.y + 2.45, g.position.z);
+    l.intensity = 14 * (u.k || 0) * (0.97 + 0.03 * Math.sin(t * 1.7 + i * 2));
+  });
+}
+
+
+// 影カメラのテクセルスナップ
+const _lRot = new THREE.Matrix4().lookAt(new THREE.Vector3(9, 22, 7), new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 1, 0));
+const _lInv = _lRot.clone().transpose();
+const _sv = new THREE.Vector3();
+function snapShadow(src, out) {
+  const texel = (key.shadow.camera.right - key.shadow.camera.left) / key.shadow.mapSize.x;
+  _sv.copy(src).applyMatrix4(_lInv);
+  _sv.x = Math.round(_sv.x / texel) * texel; _sv.y = Math.round(_sv.y / texel) * texel;
+  out.copy(_sv.applyMatrix4(_lRot));
+}
+
+// 鋼の玉：真鍮と銅の帯をテクスチャに焼き込み、映り込みは少しだけ丸める
+let _ballMat = null;
+function ballMaterial() {
+  if (_ballMat) return _ballMat;
+  const W = 1024, H = 512;
+  const band = (ctx, col, rough) => {
+    const lineV = (u, w, c) => { ctx.fillStyle = c; for (const x of [u * W, u * W + W]) ctx.fillRect(x - w / 2, 0, w, H); ctx.fillRect(u * W - w / 2 - W, 0, w, H); };
+    ctx.fillStyle = rough ? '#2e2e2e' : '#eef0f2'; ctx.fillRect(0, 0, W, H);
+    const brass = rough ? '#5a5a5a' : '#d9a548', copper = rough ? '#4a4a4a' : '#c8744a', dark = rough ? '#8a8a8a' : '#3a2a18';
+    // 子午線（真鍮）
+    for (const u of [0, 0.5]) { lineV(u, 26, dark); lineV(u, 20, brass); }
+    // 細い銅の線
+    for (const u of [0.25, 0.75]) { lineV(u, 12, dark); lineV(u, 8, copper); }
+    // 赤道（真鍮・太め）
+    ctx.fillStyle = dark; ctx.fillRect(0, H / 2 - 15, W, 30);
+    ctx.fillStyle = brass; ctx.fillRect(0, H / 2 - 12, W, 24);
+    if (!rough) { ctx.fillStyle = 'rgba(255,240,200,0.35)'; ctx.fillRect(0, H / 2 - 12, W, 4); }
+  };
+  const map = GFX.canvasTex(W, H, ctx => band(ctx, null, false));
+  const rmap = GFX.canvasTex(W, H, ctx => band(ctx, null, true), false);
+  const an = renderer.capabilities.getMaxAnisotropy ? renderer.capabilities.getMaxAnisotropy() : 1;
+  map.anisotropy = rmap.anisotropy = Math.min(8, an);
+  _ballMat = new THREE.MeshPhysicalMaterial({ color: 0xffffff, map, metalness: 1, roughness: 1, roughnessMap: rmap, envMapIntensity: 1.0 });
+  return _ballMat;
 }
 
 // ---------- 入力 ----------
@@ -958,8 +1008,9 @@ function frame(now) {
     }
 
     // 光と影は玉の近くへ
-    key.target.position.copy(camTarget);
-    key.position.copy(camTarget).add(tmpV.set(9, 22, 7));
+    // 影はテクセル単位にスナップして、カメラが動いても影のフチがザワつかんようにする
+    snapShadow(camTarget, key.target.position);
+    key.position.copy(key.target.position).add(tmpV.set(9, 22, 7));
     rim.target.position.copy(camTarget);
     rim.position.copy(camTarget).add(tmpV.set(-6, 8, -14));
     dust.uniforms.uT.value = T; dust.uniforms.uC.value.copy(camTarget);
