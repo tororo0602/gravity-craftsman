@@ -349,18 +349,19 @@ export function streakTex() {
 
 // ふわっとした雲
 export function cloudTex() {
+  // 透明な所の色が黒に化けて縁が暗くならんよう、キャンバスを通さず直接テクスチャにする
   const S = 256, n = makeNoise(3, 3, 6);
-  const cv = document.createElement('canvas'); cv.width = cv.height = S;
-  const c = cv.getContext('2d'), img = c.createImageData(S, S), d = img.data;
+  const d = new Uint8Array(S * S * 4);
   for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
     const dx = x / S - 0.5, dy = y / S - 0.5, r = Math.hypot(dx * 1.1, dy * 1.6) * 2;
     const a = cl((n(x / S, y / S) * 1.3 - 0.2) * (1 - sst(0.45, 1, r)) * 1.6);
-    const sh = 0.75 + 0.25 * (1 - y / S);
+    const sh = 0.75 + 0.25 * (y / S);
     const i = (y * S + x) * 4;
     d[i] = 255 * sh; d[i + 1] = 248 * sh; d[i + 2] = 244 * sh; d[i + 3] = a * 255;
   }
-  c.putImageData(img, 0, 0);
-  const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace; return t;
+  const t = new THREE.DataTexture(d, S, S);
+  t.colorSpace = THREE.SRGBColorSpace; t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter; t.generateMipmaps = true; t.needsUpdate = true;
+  return t;
 }
 
 // ビルの窓

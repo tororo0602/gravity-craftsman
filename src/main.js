@@ -86,6 +86,17 @@ const FinishShader = {
     }`,
 };
 let finishPass = null;
+// 光りすぎ・計算の破綻（NaN）を描画の直後に消す。ブルームが黒い四角や白い点滅に広げるのを防ぐ
+const SanitizeShader = {
+  uniforms: { tDiffuse: { value: null } },
+  vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
+  fragmentShader: `uniform sampler2D tDiffuse; varying vec2 vUv;
+    void main(){
+      vec4 c = texture2D(tDiffuse, vUv);
+      bool ok = c.r > -1e6 && c.r < 1e6 && c.g > -1e6 && c.g < 1e6 && c.b > -1e6 && c.b < 1e6;
+      gl_FragColor = ok ? vec4(clamp(c.rgb, 0.0, 48.0), c.a) : vec4(0.0, 0.0, 0.0, 1.0);
+    }`,
+};
 
 // ---------- 画質 ----------
 const QUAL = {
@@ -109,6 +120,7 @@ function applyQuality() {
     const rt = new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType, samples: q.msaa });
     composer = new EffectComposer(renderer, rt);
     composer.addPass(new RenderPass(scene, camera));
+    composer.addPass(new ShaderPass(SanitizeShader));
     bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), 0.55, 0.5, 0.97);
     composer.addPass(bloom);
     finishPass = new ShaderPass(FinishShader);
@@ -186,6 +198,9 @@ function applyTheme(name) {
   key.color.setHex(t.key[0]); key.intensity = t.key[1];
   rim.color.setHex(t.rim[0]); rim.intensity = t.rim[1];
   setLightDir(t.keyOff);
+  const sb = t.shadowBias || [-0.0004, 0.03];
+  key.shadow.bias = sb[0]; key.shadow.normalBias = sb[1];
+  renderer.setClearColor(t.clear ?? t.fog[0], 1);
   if (t.dust) { dust.userData.pts.visible = true; dust.uniforms.uCol.value.set(...t.dust.col); dust.uniforms.uRise.value = t.dust.rise; }
   else dust.userData.pts.visible = false;
   rain.visible = !!t.rain;

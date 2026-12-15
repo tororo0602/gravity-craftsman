@@ -21,8 +21,8 @@ export function triMat2({ top, side, topR, sideR, scale = 0.25, sideScale, rough
       .replace('#include <common>', `#include <common>
         varying vec3 vTP; varying vec3 vTN; uniform float uTS; uniform float uSS; uniform sampler2D uSide; uniform sampler2D uTopR; uniform sampler2D uSideR; uniform float uEside;`)
       .replace('#include <map_fragment>', `
-        vec3 tn = normalize(vTN);
-        vec3 bw = pow(abs(tn), vec3(4.0)); bw /= (bw.x + bw.y + bw.z);
+        vec3 tn = vTN / max(length(vTN), 1e-4);
+        vec3 bw = pow(abs(tn), vec3(4.0)) + 1e-4; bw /= (bw.x + bw.y + bw.z);
         vec4 tX = texture2D(uSide, vTP.zy * uSS);
         vec4 tY = texture2D(map, vTP.xz * uTS);
         vec4 tZ = texture2D(uSide, vTP.xy * uSS + 0.37);
@@ -79,9 +79,9 @@ export const THEME = {
     floor: 'asphalt', stone: 'stone', trim: 'neonTrim', rail: 'chrome', under: 'column', ball: 'steel',
   },
   sky: {
-    sky: ['#3a4c8c', '#f09a62', '#f6c49a', '#c99aa6'], sun: { dir: [-0.62, 0.22, -0.75], col: [1.0, 0.72, 0.42] },
+    sky: ['#3a4c8c', '#f09a62', '#f6c49a', '#c99aa6'], sun: { dir: [-0.62, 0.22, -0.75], col: [1.0, 0.72, 0.42] }, clear: 0xf0b48c,
     fog: [0xe8b090, 0.0065], exposure: 1.0, envI: 1.0,
-    hemi: [0xffd2b0, 0x7a6a88, 0.85], key: [0xffb978, 3.0], keyOff: [-14, 12, -17], rim: [0x8ea0ff, 0.8], rimOff: [8, 6, 12],
+    hemi: [0xffd2b0, 0x7a6a88, 0.85], key: [0xffb978, 3.0], keyOff: [-12, 19, -14], rim: [0x8ea0ff, 0.8], shadowBias: [-0.0008, 0.06], rimOff: [8, 6, 12],
     lamp: { style: 'toro', color: 0xffc070 }, dust: { col: [1.2, 1.05, 0.85], rise: 0.05, n: 0.7 },
     floor: 'grass', stone: 'marble', trim: null, rail: 'marble', under: 'island', ball: 'steel',
   },
@@ -133,7 +133,7 @@ export function makeSkyDome() {
       cTop: { value: new THREE.Color() }, cMid: { value: new THREE.Color() }, cBot: { value: new THREE.Color() }, cDeep: { value: new THREE.Color() },
       sunDir: { value: new THREE.Vector3(0, 1, 0) }, sunCol: { value: new THREE.Color(0, 0, 0) },
     },
-    vertexShader: `varying vec3 vDir; void main(){ vDir = position; vec4 p = projectionMatrix * modelViewMatrix * vec4(position,1.0); gl_Position = p.xyww; }`,
+    vertexShader: `varying vec3 vDir; void main(){ vDir = position; vec4 p = projectionMatrix * modelViewMatrix * vec4(position,1.0); gl_Position = vec4(p.xy, p.w * 0.9995, p.w); }`,
     fragmentShader: `uniform vec3 cTop; uniform vec3 cMid; uniform vec3 cBot; uniform vec3 cDeep; uniform vec3 sunDir; uniform vec3 sunCol; varying vec3 vDir;
       void main(){
         vec3 d = normalize(vDir);
@@ -146,7 +146,7 @@ export function makeSkyDome() {
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
       }`,
-    side: THREE.BackSide, depthWrite: false, depthTest: true, fog: false,
+    side: THREE.BackSide, depthWrite: false, depthTest: false, fog: false,
   });
   const mesh = new THREE.Mesh(new THREE.SphereGeometry(300, 48, 24), mat);
   mesh.frustumCulled = false; mesh.renderOrder = -10;
@@ -279,6 +279,15 @@ export function rockUnder(sx, sz, depth, seed) {
     pos.push(...a, ...b, ...c, ...b, ...d, ...c);
   }
   for (let i = 0; i < N; i++) { const a = pts[K][i], b = pts[K][(i + 1) % N]; pos.push(...a, ...b, ...tip); }
+  // 面積ゼロの三角は法線が作れず NaN の元になるので捨てる
+  const keep = [];
+  for (let i = 0; i < pos.length; i += 9) {
+    const ux = pos[i + 3] - pos[i], uy = pos[i + 4] - pos[i + 1], uz = pos[i + 5] - pos[i + 2];
+    const vx = pos[i + 6] - pos[i], vy = pos[i + 7] - pos[i + 1], vz = pos[i + 8] - pos[i + 2];
+    const cx = uy * vz - uz * vy, cy = uz * vx - ux * vz, cz = ux * vy - uy * vx;
+    if (Math.hypot(cx, cy, cz) > 1e-6) for (let k = 0; k < 9; k++) keep.push(pos[i + k]);
+  }
+  pos.length = 0; pos.push(...keep);
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
   g.computeVertexNormals();
@@ -533,6 +542,7 @@ export function buildDeco(name, ctx) {
         const t = new THREE.CanvasTexture(cv); t.wrapS = t.wrapT = THREE.RepeatWrapping; return t;
       });
       const sun = new THREE.Vector3(...THEME.sky.sun.dir).normalize();
+      let layerN = 0;
       const layer = (y, sc, speed, op) => {
         const m = own(new THREE.ShaderMaterial({
           uniforms: { uT: { value: 0 }, uN: { value: nt }, uSun: { value: sun }, uOp: { value: op } },
@@ -558,7 +568,7 @@ export function buildDeco(name, ctx) {
             }`,
           transparent: true, depthWrite: false, fog: false,
         }));
-        const c = add(new THREE.PlaneGeometry(700, 700), m); c.rotation.x = -Math.PI / 2; c.position.y = y;
+        const c = add(new THREE.PlaneGeometry(700, 700), m); c.rotation.x = -Math.PI / 2; c.position.y = y; c.renderOrder = -4 + layerN++;
         upd.push((dt, t) => { m.uniforms.uT.value = t; });
         return c;
       };
@@ -570,7 +580,7 @@ export function buildDeco(name, ctx) {
       for (const [x, z] of around(16, 6, 50)) {
         const sm = own(new THREE.SpriteMaterial({ map: ct, color: new THREE.Color(1.05, 0.86, 0.8), transparent: true, depthWrite: false, opacity: 0.85 }));
         const s = new THREE.Sprite(sm); const k = 8 + r() * 14; s.scale.set(k * 1.6, k, 1);
-        s.position.set(x, minTop - 6 - r() * 14, z); group.add(s); clouds.push({ s, v: 0.3 + r() * 0.5, x0: x });
+        s.position.set(x, minTop - 6 - r() * 14, z); s.renderOrder = -1; group.add(s); clouds.push({ s, v: 0.3 + r() * 0.5, x0: x });
       }
       upd.push((dt, t) => { for (const c of clouds) c.s.position.x = c.x0 + Math.sin(t * 0.02 * c.v + c.x0) * 6; });
       // 浮き島（草の上に木、端から滝）
