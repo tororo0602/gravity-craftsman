@@ -7,7 +7,10 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import { STAGES } from './stages.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { STAGES, THEMES } from './stages.js';
+import * as TH from './themes.js';
+import { buildGimmick } from './gimmickvis.js';
 import { createGame, tiltQuat, BALL_R, rampPose } from './physics.js';
 import * as GFX from './gfx.js';
 import { Sound } from './audio.js';
@@ -36,8 +39,9 @@ renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 
 const scene = new THREE.Scene();
-scene.background = GFX.bgTexture();
-scene.environment = GFX.workshopEnv(renderer);
+const dome = TH.makeSkyDome();
+scene.add(dome);
+const envCache = {};
 scene.environmentIntensity = 0.75;
 scene.fog = new THREE.FogExp2(0x150e09, 0.0145);
 
@@ -61,6 +65,27 @@ const M = GFX.makeMaterials(renderer);
 const glowTex = GFX.glowTexture();
 const arrowTex = GFX.arrowTexture();
 const shaftTex = GFX.shaftTexture();
+const bank = TH.makeMatBank(renderer, M);
+
+// 画面の仕上げ：周辺を少し落とし、溶鉱炉では陽炎で揺らす
+const FinishShader = {
+  uniforms: { tDiffuse: { value: null }, uT: { value: 0 }, uHaze: { value: 0 }, uVig: { value: 0.38 } },
+  vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
+  fragmentShader: `uniform sampler2D tDiffuse; uniform float uT, uHaze, uVig; varying vec2 vUv;
+    void main(){
+      vec2 uv = vUv;
+      if (uHaze > 0.0) {
+        float w = 0.35 + 0.65*smoothstep(0.0, 0.9, 1.0 - uv.y);
+        uv.x += (sin(uv.y*58.0 + uT*5.5)*0.0016 + sin(uv.y*21.0 - uT*3.7 + uv.x*11.0)*0.0011)*uHaze*w;
+        uv.y += sin(uv.x*37.0 + uT*4.1)*0.0009*uHaze*w;
+      }
+      vec4 c = texture2D(tDiffuse, uv);
+      vec2 d = vUv - 0.5;
+      c.rgb *= clamp(1.0 - uVig*dot(d, d)*2.4, 0.0, 1.0);
+      gl_FragColor = c;
+    }`,
+};
+let finishPass = null;
 
 // ---------- 画質 ----------
 const QUAL = {
@@ -79,13 +104,16 @@ function applyQuality() {
     key.shadow.mapSize.set(q.shadow, q.shadow);
     if (key.shadow.map) { key.shadow.map.dispose(); key.shadow.map = null; }
   }
-  if (composer) { composer.dispose(); composer = null; }
+  if (composer) { composer.dispose(); composer = null; finishPass = null; }
   if (q.bloom) {
     const rt = new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType, samples: q.msaa });
     composer = new EffectComposer(renderer, rt);
     composer.addPass(new RenderPass(scene, camera));
     bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), 0.55, 0.5, 0.97);
     composer.addPass(bloom);
+    finishPass = new ShaderPass(FinishShader);
+    finishPass.uniforms.uHaze.value = curTheme === 'furnace' ? 1 : 0;
+    composer.addPass(finishPass);
     composer.addPass(new OutputPass());
   }
   resize();
@@ -101,31 +129,68 @@ function resize() {
 }
 window.addEventListener('resize', resize);
 
-// ---------- 背景の遠景（はるか下の作業台・漂う塵） ----------
-const deep = new THREE.Group(); scene.add(deep);
-{
-  const t = M.darkTex.clone(); t.needsUpdate = true; t.repeat.set(30, 30);
-  const floor = new THREE.Mesh(new THREE.PlaneGeometry(500, 500), new THREE.MeshStandardMaterial({ map: t, roughness: 0.9 }));
-  floor.rotation.x = -Math.PI / 2; floor.name = 'deepfloor';
-  deep.add(floor);
-}
+// ---------- 漂う塵・雨 ----------
 const dust = (() => {
   const n = 260, g = new THREE.BufferGeometry(), p = new Float32Array(n * 3), s = new Float32Array(n);
   for (let i = 0; i < n; i++) { p[i * 3] = (Math.random() - 0.5) * 50; p[i * 3 + 1] = (Math.random() - 0.3) * 22; p[i * 3 + 2] = (Math.random() - 0.5) * 50; s[i] = Math.random(); }
   g.setAttribute('position', new THREE.BufferAttribute(p, 3)); g.setAttribute('seed', new THREE.BufferAttribute(s, 1));
   const m = new THREE.ShaderMaterial({
-    uniforms: { uT: { value: 0 }, uC: { value: new THREE.Vector3() }, uMap: { value: glowTex }, uPR: { value: 1 } },
-    vertexShader: `uniform float uT; uniform vec3 uC; uniform float uPR; attribute float seed; varying float vA;
-      void main(){ vec3 p = position; p.y += mod(uT*0.25*(0.4+seed), 22.0); p.x += sin(uT*0.3+seed*40.0)*1.5;
+    uniforms: { uT: { value: 0 }, uC: { value: new THREE.Vector3() }, uMap: { value: glowTex }, uPR: { value: 1 }, uCol: { value: new THREE.Vector3(1, 0.75, 0.45) }, uRise: { value: 0.25 } },
+    vertexShader: `uniform float uT; uniform vec3 uC; uniform float uPR; uniform float uRise; attribute float seed; varying float vA;
+      void main(){ vec3 p = position; p.y += mod(uT*uRise*(0.4+seed), 22.0); p.x += sin(uT*0.3+seed*40.0)*1.5;
         p = uC + mod(p - uC + vec3(25.0,7.0,25.0), vec3(50.0,22.0,50.0)) - vec3(25.0,7.0,25.0);
         vec4 mv = modelViewMatrix*vec4(p,1.0); gl_Position = projectionMatrix*mv;
         gl_PointSize = (1.5+seed*2.5)*uPR*(30.0/-mv.z); vA = (0.25+0.5*seed)*smoothstep(60.0,10.0,-mv.z)*(0.6+0.4*sin(uT*1.3+seed*20.0)); }`,
-    fragmentShader: `uniform sampler2D uMap; varying float vA; void main(){ vec4 t = texture2D(uMap, gl_PointCoord); gl_FragColor = vec4(vec3(1.0,0.75,0.45)*1.4, t.a*vA); }`,
+    fragmentShader: `uniform sampler2D uMap; uniform vec3 uCol; varying float vA; void main(){ vec4 t = texture2D(uMap, gl_PointCoord); gl_FragColor = vec4(uCol*1.4, t.a*vA); }`,
     transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
   });
   const pts = new THREE.Points(g, m); pts.frustumCulled = false; scene.add(pts);
+  m.userData.pts = pts;
   return m;
 })();
+const rain = (() => {
+  const n = 1400, g = new THREE.BufferGeometry();
+  const p = new Float32Array(n * 6), s = new Float32Array(n * 2), e = new Float32Array(n * 2);
+  for (let i = 0; i < n; i++) {
+    const x = (Math.random() - 0.5) * 44, y = (Math.random() - 0.3) * 26, z = (Math.random() - 0.5) * 44, sd = Math.random();
+    for (let k = 0; k < 2; k++) { p.set([x, y, z], (i * 2 + k) * 3); s[i * 2 + k] = sd; e[i * 2 + k] = k; }
+  }
+  g.setAttribute('position', new THREE.BufferAttribute(p, 3)); g.setAttribute('seed', new THREE.BufferAttribute(s, 1)); g.setAttribute('endp', new THREE.BufferAttribute(e, 1));
+  const m = new THREE.ShaderMaterial({
+    uniforms: { uT: { value: 0 }, uC: { value: new THREE.Vector3() } },
+    vertexShader: `uniform float uT; uniform vec3 uC; attribute float seed; attribute float endp; varying float vA;
+      void main(){ vec3 p = position; p.y -= uT*(17.0+seed*7.0); p.x -= uT*1.6;
+        p = uC + mod(p - uC + vec3(22.0,9.0,22.0), vec3(44.0,26.0,44.0)) - vec3(22.0,9.0,22.0);
+        p.y += endp*(0.55+seed*0.4); p.x += endp*0.06;
+        vec4 mv = modelViewMatrix*vec4(p,1.0); gl_Position = projectionMatrix*mv;
+        vA = (1.0 - endp)*(0.12+0.22*seed)*smoothstep(55.0, 6.0, -mv.z); }`,
+    fragmentShader: `varying float vA; void main(){ gl_FragColor = vec4(vec3(0.75,0.85,1.2)*vA, vA); }`,
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  });
+  const l = new THREE.LineSegments(g, m); l.frustumCulled = false; l.visible = false; scene.add(l);
+  return l;
+})();
+
+// ---------- 世界ごとの空気（空・霧・光・映り込み） ----------
+let curTheme = null, TC = TH.THEME.workshop;
+function applyTheme(name) {
+  if (!TH.THEME[name]) name = 'workshop';
+  const t = TH.THEME[name];
+  curTheme = name; TC = t;
+  TH.setDome(dome, t);
+  scene.environment = envCache[name] || (envCache[name] = TH.makeEnv(renderer, name));
+  scene.environmentIntensity = t.envI;
+  scene.fog.color.setHex(t.fog[0]); scene.fog.density = t.fog[1];
+  renderer.toneMappingExposure = t.exposure;
+  hemi.color.setHex(t.hemi[0]); hemi.groundColor.setHex(t.hemi[1]); hemi.intensity = t.hemi[2];
+  key.color.setHex(t.key[0]); key.intensity = t.key[1];
+  rim.color.setHex(t.rim[0]); rim.intensity = t.rim[1];
+  setLightDir(t.keyOff);
+  if (t.dust) { dust.userData.pts.visible = true; dust.uniforms.uCol.value.set(...t.dust.col); dust.uniforms.uRise.value = t.dust.rise; }
+  else dust.userData.pts.visible = false;
+  rain.visible = !!t.rain;
+  if (finishPass) finishPass.uniforms.uHaze.value = name === 'furnace' ? 1 : 0;
+}
 
 // ---------- 火花・きらめき ----------
 const FX = (() => {
@@ -208,11 +273,46 @@ function buildStage(idx) {
   const dispose = [];
   const dyn = [];      // 毎フレーム物理と同期するもの
   const anim = [];     // 毎フレーム動かす演出
-  const statics = { wood: [], brass: [], steel: [], dark: [], darkSteel: [], enamel: [] };
+  const tn = TH.THEME[def.theme] ? def.theme : 'workshop';
+  applyTheme(tn);
+  const statics = {};
+  const push = (k, g) => (statics[k] || (statics[k] = [])).push(g);
+  const RAIL = { brass: 'brass', iron: 'rail_iron', chrome: 'chrome', steel: 'steel', marble: 'marble' };
+  const railK = RAIL[TC.rail] || 'brass';
+  let rockSeed = idx * 31 + 7;
+  // 床の下：テーマごとに柱・梁・岩
+  const under = (x, z, bot, sx, sz, round = false) => {
+    switch (TC.under) {
+      case 'caveRock': case 'island': {
+        const depth = 2.5 + Math.sqrt(sx * sz) * 0.9;
+        push(TC.under === 'island' ? 'rock' : 'caveRock', placed(TH.rockUnder(sx * (round ? 0.82 : 0.98), sz * (round ? 0.82 : 0.98), depth, rockSeed++), [x, bot + 0.02, z]));
+        return;
+      }
+      case 'girder': {
+        const ins = 0.5, pts = sx * sz > 12 ? [[-1, -1], [1, -1], [-1, 1], [1, 1]] : [[0, 0]];
+        for (const [a, b] of pts) push('iron2', placed(new THREE.BoxGeometry(0.34, 40, 0.34), [x + a * (sx / 2 - ins), bot - 20, z + b * (sz / 2 - ins)]));
+        if (sx * sz > 12) {
+          push('iron2', placed(new THREE.BoxGeometry(sx - 0.6, 0.32, 0.22), [x, bot - 0.2, z - sz / 2 + ins]));
+          push('iron2', placed(new THREE.BoxGeometry(sx - 0.6, 0.32, 0.22), [x, bot - 0.2, z + sz / 2 - ins]));
+        }
+        return;
+      }
+      default: {
+        const k = TC.under === 'brassCol' ? 'brass' : 'darkSteel';
+        const ins = 0.55, pts = sx * sz > 12 ? [[-1, -1], [1, -1], [-1, 1], [1, 1]] : [[0, 0]];
+        for (const [a, b] of pts) {
+          const cx = x + a * (sx / 2 - ins), cz = z + b * (sz / 2 - ins);
+          push(k, placed(new THREE.CylinderGeometry(round ? 0.4 : 0.16, round ? 0.5 : 0.22, 40, 10), [cx, bot - 20, cz]));
+          if (TC.under === 'brassCol') push('darkSteel', placed(new THREE.CylinderGeometry(0.3, 0.3, 0.12, 10), [cx, bot - 0.08, cz]));
+        }
+      }
+    }
+  };
   const add = (o, cast = true, recv = true) => { o.castShadow = cast; o.receiveShadow = recv; stageG.add(o); return o; };
   const mesh = (geo, mat, cast = true, recv = true) => { dispose.push(geo); return add(new THREE.Mesh(geo, mat), cast, recv); };
   const ownMat = m => { dispose.push(m); if (m.map) dispose.push(m.map); return m; };
   let minTop = Infinity, bb = new THREE.Box3();
+  const gctx = { M, bank, game, stageG, dispose, dyn, anim, FX, glowTex, arrowTex, theme: tn, renderer, q: qName, pushStatic: (k, geo, pos) => push(k, placed(geo, pos)) };
 
   for (const th of game.things) {
     const el = th.el;
@@ -220,35 +320,37 @@ function buildStage(idx) {
       case 'static': {
         const [sx, sy, sz] = el.s;
         const q = el.rot ? new THREE.Quaternion().setFromEuler(new THREE.Euler(...el.rot)) : null;
-        const mk = el.rail ? 'brass' : (MAT_OF[el.m] || 'wood');
-        statics[mk].push(placed(rbox(sx, sy, sz, el.rail ? 0.1 : 0.12), el.p, q));
+        const mk = el.rail ? railK : (MAT_OF[el.m] && el.m !== 'wood' ? MAT_OF[el.m] : TH.floorKey(el.m, tn));
+        push(mk, placed(rbox(sx, sy, sz, el.rail ? 0.1 : 0.12), el.p, q));
+        if (el.rail && TC.rail === 'chrome') push('neonPink', placed(new THREE.BoxGeometry(sx > sz ? sx - 0.1 : 0.07, 0.05, sx > sz ? 0.07 : sz - 0.1), [el.p[0], el.p[1] + sy / 2 + 0.02, el.p[2]], q));
         if (el.floor) {
           const top = el.p[1] + sy / 2;
           minTop = Math.min(minTop, top);
           bb.expandByPoint(tmpV.set(el.p[0] - sx / 2, top, el.p[2] - sz / 2)); bb.expandByPoint(tmpV.set(el.p[0] + sx / 2, top, el.p[2] + sz / 2));
-          // 真鍮の帯
-          statics.brass.push(placed(new THREE.BoxGeometry(sx + 0.05, 0.09, sz + 0.05), [el.p[0], top - Math.min(0.4, sy * 0.4), el.p[2]]));
-          // 下の支柱
-          const bot = el.p[1] - sy / 2, ins = 0.55;
-          const cx = [el.p[0] - sx / 2 + ins, el.p[0] + sx / 2 - ins], cz = [el.p[2] - sz / 2 + ins, el.p[2] + sz / 2 - ins];
-          const cols = sx * sz > 12 ? [[cx[0], cz[0]], [cx[1], cz[0]], [cx[0], cz[1]], [cx[1], cz[1]]] : [[el.p[0], el.p[2]]];
-          for (const [x, z] of cols) statics.darkSteel.push(placed(new THREE.CylinderGeometry(0.16, 0.22, 40, 10), [x, bot - 20, z]));
+          // 縁の帯
+          if (TC.trim === 'neonTrim') push('neonTrim', placed(new THREE.BoxGeometry(sx + 0.04, 0.05, sz + 0.04), [el.p[0], top - 0.07, el.p[2]]));
+          else if (TC.trim) push(TC.trim, placed(new THREE.BoxGeometry(sx + 0.05, 0.09, sz + 0.05), [el.p[0], top - Math.min(0.4, sy * 0.4), el.p[2]]));
+          // 下の支え
+          under(el.p[0], el.p[2], el.p[1] - sy / 2, sx, sz);
         }
         break;
       }
       case 'ramp': {
         const r = th.pose;
-        statics.wood.push(placed(rbox(r.size[0], 1, r.size[2], 0.12), [r.c.x, r.c.y, r.c.z], toQ(r.q)));
-        statics.darkSteel.push(placed(new THREE.CylinderGeometry(0.16, 0.22, 40, 10), [r.c.x, r.c.y - 20.5, r.c.z]));
+        push(TH.floorKey(el.m, tn), placed(rbox(r.size[0], 1, r.size[2], 0.12), [r.c.x, r.c.y, r.c.z], toQ(r.q)));
+        if (TC.under === 'caveRock' || TC.under === 'island') under(r.c.x, r.c.z, r.c.y - 0.5, r.size[0] * 0.8, r.size[2] * 0.6);
+        else push('darkSteel', placed(new THREE.CylinderGeometry(0.16, 0.22, 40, 10), [r.c.x, r.c.y - 20.5, r.c.z]));
         break;
       }
       case 'disc': {
         const top = el.p[1];
         minTop = Math.min(minTop, top);
         bb.expandByPoint(tmpV.set(el.p[0] - el.r, top, el.p[2] - el.r)); bb.expandByPoint(tmpV.set(el.p[0] + el.r, top, el.p[2] + el.r));
-        statics.wood.push(placed(new THREE.CylinderGeometry(el.r, el.r, 1, 72), [el.p[0], top - 0.5, el.p[2]]));
-        statics.brass.push(placed(new THREE.CylinderGeometry(el.r + 0.03, el.r + 0.03, 0.09, 72, 1, true), [el.p[0], top - 0.4, el.p[2]]));
-        statics.darkSteel.push(placed(new THREE.CylinderGeometry(0.4, 0.5, 40, 12), [el.p[0], top - 21, el.p[2]]));
+        push(TH.floorKey(el.m, tn), placed(new THREE.CylinderGeometry(el.r, el.r, 1, 72), [el.p[0], top - 0.5, el.p[2]]));
+        if (TC.trim === 'neonTrim') push('neonTrim', placed(new THREE.CylinderGeometry(el.r + 0.02, el.r + 0.02, 0.05, 72, 1, true), [el.p[0], top - 0.07, el.p[2]]));
+        else if (TC.trim) push(TC.trim, placed(new THREE.CylinderGeometry(el.r + 0.03, el.r + 0.03, 0.09, 72, 1, true), [el.p[0], top - 0.4, el.p[2]]));
+        if (TC.under === 'caveRock' || TC.under === 'island') under(el.p[0], el.p[2], top - 1, el.r * 2, el.r * 2, true);
+        else push(TC.under === 'brassCol' ? 'brass' : TC.under === 'girder' ? 'iron2' : 'darkSteel', placed(new THREE.CylinderGeometry(0.4, 0.5, 40, 12), [el.p[0], top - 21, el.p[2]]));
         break;
       }
       case 'bumper': {
@@ -287,7 +389,7 @@ function buildStage(idx) {
           if (el.axis === 'z') post.rotation.y = Math.PI / 2;
           post.castShadow = true; stageG.add(post); dispose.push(post.geometry);
         }
-        statics.darkSteel.push(placed(new THREE.CylinderGeometry(0.2, 0.3, 40, 10), [pv.x, pv.y - 21.5, pv.z]));
+        push('darkSteel', placed(new THREE.CylinderGeometry(0.2, 0.3, 40, 10), [pv.x, pv.y - 21.5, pv.z]));
         break;
       }
       case 'pendulum': {
@@ -295,13 +397,13 @@ function buildStage(idx) {
         // 門型の梁
         const span = el.len * Math.sin(el.amp) + el.r + 1.6;
         const beamGeo = rbox(ax === 'z' ? span * 2 + 0.6 : 0.5, 0.5, ax === 'z' ? 0.5 : span * 2 + 0.6, 0.1);
-        statics.dark.push(placed(beamGeo, [pv[0], pv[1] + 0.25, pv[2]]));
+        push('dark', placed(beamGeo, [pv[0], pv[1] + 0.25, pv[2]]));
         for (const sg of [-1, 1]) {
           const x = pv[0] + (ax === 'z' ? sg * span : 0), z = pv[2] + (ax === 'x' ? sg * span : 0);
-          statics.darkSteel.push(placed(new THREE.CylinderGeometry(0.18, 0.24, pv[1] + 40, 10), [x, pv[1] - (pv[1] + 40) / 2, z]));
-          statics.brass.push(placed(new THREE.BoxGeometry(0.6, 0.15, 0.6), [x, pv[1] + 0.55, z]));
+          push('darkSteel', placed(new THREE.CylinderGeometry(0.18, 0.24, pv[1] + 40, 10), [x, pv[1] - (pv[1] + 40) / 2, z]));
+          push('brass', placed(new THREE.BoxGeometry(0.6, 0.15, 0.6), [x, pv[1] + 0.55, z]));
         }
-        statics.brass.push(placed(new THREE.CylinderGeometry(0.28, 0.28, 0.7, 16).rotateX(ax === 'z' ? Math.PI / 2 : 0).rotateZ(ax === 'x' ? Math.PI / 2 : 0), pv));
+        push('brass', placed(new THREE.CylinderGeometry(0.28, 0.28, 0.7, 16).rotateX(ax === 'z' ? Math.PI / 2 : 0).rotateZ(ax === 'x' ? Math.PI / 2 : 0), pv));
         const rod = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 1, 8), M.steel); rod.castShadow = true; stageG.add(rod); dispose.push(rod.geometry);
         const bob = new THREE.Group(); stageG.add(bob);
         const sph = new THREE.Mesh(new THREE.SphereGeometry(el.r, 40, 28), M.darkSteel); sph.castShadow = true;
@@ -398,7 +500,7 @@ function buildStage(idx) {
           const rail = new THREE.Mesh(new THREE.BoxGeometry(sx + 0.1, 0.16, sz), M.brass); rail.position.y = y; g.add(rail); dispose.push(rail.geometry);
         }
         // 溝
-        statics.dark.push(placed(new THREE.BoxGeometry(sx + 0.3, 0.06, 0.5), [el.p[0], el.p[1] + 0.005, el.p[2]]));
+        push('dark', placed(new THREE.BoxGeometry(sx + 0.3, 0.06, 0.5), [el.p[0], el.p[1] + 0.005, el.p[2]]));
         dyn.push(() => { g.position.copy(th.body.position); });
         break;
       }
@@ -421,7 +523,7 @@ function buildStage(idx) {
           // 昇降機の柱
           for (const [ox, oz] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) {
             const x = el.a[0] + ox * (sx / 2 + 0.25), z = el.a[2] + oz * (sz / 2 + 0.25);
-            statics.brass.push(placed(new THREE.CylinderGeometry(0.09, 0.09, el.b[1] - el.a[1] + 2.4, 10), [x, (el.a[1] + el.b[1]) / 2 + 0.6, z]));
+            push('brass', placed(new THREE.CylinderGeometry(0.09, 0.09, el.b[1] - el.a[1] + 2.4, 10), [x, (el.a[1] + el.b[1]) / 2 + 0.6, z]));
           }
         }
         anim.push((dt, t) => { am.map.offset.y = -(t * 0.5 % 1); });
@@ -448,6 +550,7 @@ function buildStage(idx) {
         break;
       }
       case 'lamp': break;
+      default: buildGimmick(th, gctx);
     }
   }
 
@@ -459,8 +562,8 @@ function buildStage(idx) {
     const geo = mergeGeometries(list);
     statics[k].forEach(g => g.dispose()); list.forEach(g => g.dispose());
     if (!geo) continue;
-    const mat = k === 'wood' ? M.wood : k === 'dark' ? M.dark : M[k];
-    mesh(geo, mat, k !== 'darkSteel', true);
+    const glowK = k === 'neonTrim' || k === 'neonPink' || k === 'neonCyan';
+    mesh(geo, bank.get(k), k !== 'darkSteel' && !glowK, !glowK);
   }
 
   // ランタン
@@ -468,20 +571,19 @@ function buildStage(idx) {
   for (const th of game.things) {
     if (th.type !== 'lamp') continue;
     const [x, y, z] = th.el.p;
-    const g = new THREE.Group(); g.position.set(x, y, z); stageG.add(g);
-    const post = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.09, 2.2, 10), M.brass); post.position.y = 1.1; post.castShadow = true;
-    const cage = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.26, 0.5, 6, 1, true), M.darkSteel); cage.position.y = 2.45;
-    const roof = new THREE.Mesh(new THREE.ConeGeometry(0.32, 0.25, 6), M.brass); roof.position.y = 2.82;
-    const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.15, 16, 12), M.glow); bulb.position.y = 2.45;
-    const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, color: new THREE.Color(1.8, 1.1, 0.5), blending: THREE.AdditiveBlending, depthWrite: false, transparent: true }));
-    sp.scale.setScalar(1.8); sp.position.y = 2.45;
-    g.add(post, cage, roof, bulb, sp); dispose.push(post.geometry, cage.geometry, roof.geometry, bulb.geometry, sp.material);
+    const g = TH.lampModel(TC.lamp.style, M, bank, glowTex, lampLights.length);
+    g.position.set(x, y, z); stageG.add(g);
+    const ud = g.userData;
+    ud.lc = new THREE.Color(ud.col ?? TC.lamp.color);
+    const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, color: ud.lc.clone().multiplyScalar(1.7), blending: THREE.AdditiveBlending, depthWrite: false, transparent: true }));
+    sp.scale.setScalar(1.8); sp.position.set(ud.bx || 0, ud.bulbY, 0); g.add(sp);
+    dispose.push(...ud.geos, sp.material); if (ud.ownMat) dispose.push(ud.ownMat);
     lampLights.push(g);
   }
   // 灯りは近いもの4つまで（スマホの負荷を抑える）
   const lightN = Math.min(4, lampLights.length);
   const plights = [];
-  for (let i = 0; i < lightN; i++) { const l = new THREE.PointLight(0xffa850, 14, 9, 2); stageG.add(l); plights.push(l); }
+  for (let i = 0; i < lightN; i++) { const l = new THREE.PointLight(TC.lamp.color, 14, 9, 2); stageG.add(l); plights.push(l); }
 
   // 中継の灯
   const checkVis = game.checks.map(c => {
@@ -532,16 +634,34 @@ function buildStage(idx) {
   // 玉
   const ballG = new THREE.Group(); stageG.add(ballG);
   // 帯は細いトーラスをやめてテクスチャに焼き込む（細い形状と強すぎる映り込みがチカチカの元）
-  const ballM = new THREE.Mesh(new THREE.SphereGeometry(BALL_R, 64, 48), ballMaterial()); ballM.castShadow = true; ballM.receiveShadow = false;
+  let bMat = ballMaterial();
+  if (TC.ball === 'hot') {
+    // 熱した鋼：帯はそのまま、地が橙に光って脈打つ
+    bMat = ballMaterial().clone(); bMat.emissive = new THREE.Color(1.0, 0.3, 0.05); bMat.emissiveIntensity = 1.2; dispose.push(bMat);
+    const gl = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, color: new THREE.Color(2.2, 0.8, 0.2), blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, opacity: 0.6 }));
+    gl.scale.setScalar(BALL_R * 4.2); ballG.add(gl); dispose.push(gl.material);
+    anim.push((dt, t) => { const k = 0.5 + 0.5 * Math.sin(t * 3.1); bMat.emissiveIntensity = 0.9 + 0.6 * k; gl.material.opacity = 0.45 + 0.25 * k; if (Math.random() < dt * 6) { const p = game.ball.position; FX.spawn(p.x + (Math.random() - .5) * 0.5, p.y + 0.2, p.z + (Math.random() - .5) * 0.5, { vx: 0, vy: 1.5, vz: 0, life: 0.6, size: 0.08, col: [3, 1.1, 0.2], drag: 0.5 }); } });
+  } else if (TC.ball === 'glass') {
+    // ガラスの玉：中に真鍮の芯
+    bMat = qName === 'low'
+      ? new THREE.MeshPhysicalMaterial({ color: 0xa8e8ff, roughness: 0.04, metalness: 0, transparent: true, opacity: 0.42, clearcoat: 1, envMapIntensity: 1.6 })
+      : new THREE.MeshPhysicalMaterial({ color: 0xffffff, roughness: 0.02, metalness: 0, transmission: 1, thickness: 0.9, ior: 1.45, attenuationColor: new THREE.Color(0.62, 0.9, 1.0), attenuationDistance: 1.6, clearcoat: 1, envMapIntensity: 1.4, specularIntensity: 1 });
+    dispose.push(bMat);
+    const core = new THREE.Mesh(new THREE.SphereGeometry(BALL_R * 0.42, 32, 20), M.brassHi); core.castShadow = false;
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(BALL_R * 0.62, 0.025, 8, 40), M.brassHi);
+    ballG.add(core, ring); dispose.push(core.geometry, ring.geometry);
+  }
+  const ballM = new THREE.Mesh(new THREE.SphereGeometry(BALL_R, 64, 48), bMat); ballM.castShadow = true; ballM.receiveShadow = false;
   ballG.add(ballM); dispose.push(ballM.geometry);
   // 接地の柔らかい影（落ちている時の目印にもなる）
 
-  // 遠くの作業台
-  deep.getObjectByName('deepfloor').position.y = minTop - 34;
-
   const center = new THREE.Vector3(); bb.getCenter(center);
   const sizeV = new THREE.Vector3(); bb.getSize(sizeV);
-  vis = { dispose, dyn, anim, ballG, screwVis, checkVis, lampLights, plights, center, radius: Math.max(sizeV.x, sizeV.z) * 0.5 + 4, minTop, goalG: vis_goal };
+  const radius = Math.max(sizeV.x, sizeV.z) * 0.5 + 4;
+  // 遠景（盤と一緒には傾けない）
+  const deco = TH.buildDeco(tn, { bb, minTop, center, radius, M, bank, renderer, q: qName, seed: idx + 1, glowTex });
+  scene.add(deco.group);
+  vis = { dispose, dyn, anim, ballG, screwVis, checkVis, lampLights, plights, center, radius, minTop, goalG: vis_goal, deco };
   vis_goal = null;
   FX.clear();
   updateHudStatic();
@@ -552,6 +672,7 @@ function disposeStage() {
   if (!vis) return;
   for (const o of [...stageG.children]) if (o !== FX.pts) stageG.remove(o);
   for (const d of vis.dispose) d.dispose && d.dispose();
+  if (vis.deco) { scene.remove(vis.deco.group); for (const d of vis.deco.dispose) d.dispose && d.dispose(); }
   vis = null;
 }
 
@@ -575,15 +696,19 @@ function syncVisuals(dt, t) {
     if (!u.lamp) { const g = want.find(x => !used.has(x)); if (g) { u.lamp = g; u.k = 0; used.add(g); } }
     else if (want.includes(u.lamp)) u.k = Math.min(1, (u.k || 0) + fade);
     const g = u.lamp;
-    if (g) l.position.set(g.position.x, g.position.y + 2.45, g.position.z);
+    if (g) { l.position.set(g.position.x + (g.userData.bx || 0), g.position.y + g.userData.bulbY, g.position.z); l.color.copy(g.userData.lc); }
     l.intensity = 14 * (u.k || 0) * (0.97 + 0.03 * Math.sin(t * 1.7 + i * 2));
   });
 }
 
 
 // 影カメラのテクセルスナップ
-const _lRot = new THREE.Matrix4().lookAt(new THREE.Vector3(9, 22, 7), new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 1, 0));
-const _lInv = _lRot.clone().transpose();
+const _lRot = new THREE.Matrix4(), _lInv = new THREE.Matrix4();
+function setLightDir(off) {
+  _lRot.lookAt(new THREE.Vector3(...off), new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 1, 0));
+  _lInv.copy(_lRot).transpose();
+}
+setLightDir([9, 22, 7]);
 const _sv = new THREE.Vector3();
 function snapShadow(src, out) {
   const texel = (key.shadow.camera.right - key.shadow.camera.left) / key.shadow.mapSize.x;
@@ -737,9 +862,16 @@ function rankOf(time, screws, par) { if (screws === 3 && time <= par) return 2; 
 
 function buildGrid() {
   const g = $('grid'); g.innerHTML = '';
+  let lastW = null;
   STAGES.forEach((s, i) => {
+    if (s.theme !== lastW) {
+      lastW = s.theme;
+      const h = document.createElement('div'); h.className = 'world w-' + s.theme;
+      h.innerHTML = `<span>${(THEMES[s.theme] || THEMES.workshop).name}</span>`;
+      g.appendChild(h);
+    }
     const b = save.best[i];
-    const c = document.createElement('button'); c.className = 'card';
+    const c = document.createElement('button'); c.className = 'card w-' + s.theme;
     const dots = [0, 1, 2].map(k => `<i class="dot${b && b.screws > k ? ' on' : ''}"></i>`).join('');
     c.innerHTML = `<div class="no">其の${s.no}</div><div class="nm">${s.name}</div>
       <div class="meta"><span>${b ? '最速 ' + fmt(b.time) : '未挑戦'}</span><span class="dots">${dots}</span></div>
@@ -821,13 +953,13 @@ function goSelect() {
   if (state === 'title' || state === 'result' || state === 'pause') { /* 背景の盤はそのまま */ }
   state = 'select'; buildGrid(); show('select'); input.enabled = false;
 }
-let introT = 0, runTime = 0, goalT = 0, fallFlash = 0, shake = 0;
+let introT = 0, runTime = 0, goalT = 0, fallFlash = 0, shake = 0, bladeCd = 0;
 function startStage(i) {
   buildStage(i);
   runTime = 0; introT = 0; goalT = 0;
   state = 'intro'; input.enabled = false; input.ix = input.iz = 0;
   const s = STAGES[i];
-  $('intro').innerHTML = `<div class="band"><div class="no">其の${s.no}</div><div class="nm">${s.name}</div><div class="hint">${s.hint}</div></div>`;
+  $('intro').innerHTML = `<div class="band"><div class="wn">${(THEMES[s.theme] || THEMES.workshop).name}</div><div class="no">其の${s.no}</div><div class="nm">${s.name}</div><div class="hint">${s.hint}</div></div>`;
   show('hud', 'intro');
   $('timer').textContent = fmt(0);
   snapCamera();
@@ -895,7 +1027,16 @@ function handleEvents() {
       case 'check': sound.check(); toast('中継の灯がともった', 1300); FX.burst(e.c.p.x, e.c.p.y + 1.7, e.c.p.z, { n: 30, speed: 3, up: 2, col: [3, 1.8, 0.6], size: 0.18, life: 0.9 }); break;
       case 'jump': { sound.jump(); const p = e.j.p; FX.burst(p.x, p.y + 0.2, p.z, { n: 24, speed: 4, up: 2, col: [2.6, 1.6, 0.6], size: 0.2, life: 0.6, spread: 1 }); break; }
       case 'button': sound.button(); toast('どこかで扉が開いた', 1500); shake = Math.max(shake, 0.1); break;
-      case 'gate': break;
+      case 'gate': if (e.close) sound.slam(); else sound.gateOpen(); break;
+      case 'splash': {
+        sound.splash(e.v);
+        const p = e.p, n = Math.min(40, 8 + e.v * 4);
+        const c = curTheme === 'crystal' ? [0.6, 1.6, 2.0] : [1.2, 1.4, 1.7];
+        FX.burst(p.x, p.y, p.z, { n, speed: 2 + e.v * 0.35, up: 2.5, col: c, size: 0.18, life: 0.7, grav: -14, drag: 0.6 });
+        break;
+      }
+      case 'blade': if (bladeCd <= 0) { bladeCd = 0.25; sound.clang(); const p = game.ball.position; FX.burst(p.x, p.y + 0.2, p.z, { n: 18, speed: 6, up: 1.5, col: [3, 2.6, 2], size: 0.1, life: 0.35, grav: -12 }); shake = Math.max(shake, 0.2); } break;
+      case 'respawnThing': sound.poof(); break;
       case 'goal': onGoal(); break;
       case 'fall': sound.fall(); fallFlash = 1; camSnapT = 0.25; break;
     }
@@ -923,6 +1064,7 @@ function frame(now) {
   let dt = Math.min(0.1, (now - last) / 1000); last = now;
   T += dt;
   sound.tick();
+  bladeCd -= dt;
 
   // 自動画質：重ければ一段下げる
   if (save.set.quality === 'auto' && state === 'play') {
@@ -1010,15 +1152,19 @@ function frame(now) {
     // 光と影は玉の近くへ
     // 影はテクセル単位にスナップして、カメラが動いても影のフチがザワつかんようにする
     snapShadow(camTarget, key.target.position);
-    key.position.copy(key.target.position).add(tmpV.set(9, 22, 7));
+    key.position.copy(key.target.position).add(tmpV.set(...TC.keyOff));
     rim.target.position.copy(camTarget);
-    rim.position.copy(camTarget).add(tmpV.set(-6, 8, -14));
+    rim.position.copy(camTarget).add(tmpV.set(...TC.rimOff));
     dust.uniforms.uT.value = T; dust.uniforms.uC.value.copy(camTarget);
+    rain.material.uniforms.uT.value = T; rain.material.uniforms.uC.value.copy(camTarget);
+    if (vis.deco) vis.deco.update(dt, T);
     if (fallFlash > 0) { fallFlash = 0; flash(0.25); }
   }
 
   const pr = renderer.getPixelRatio();
   dust.uniforms.uPR.value = pr; FX.m.uniforms.uPR.value = pr;
+  dome.position.copy(camera.position);
+  if (finishPass) finishPass.uniforms.uT.value = T;
   if (composer) composer.render(); else renderer.render(scene, camera);
 }
 

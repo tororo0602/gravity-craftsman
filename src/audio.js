@@ -79,6 +79,16 @@ export class Sound {
     this.noise(1.5, { freq: 6000, vol: 0.05, at: 0.3, type: 'highpass' });
   }
   stamp() { this.tone(90, 0.25, { vol: 0.5, slide: 0.6 }); this.noise(0.12, { freq: 900, vol: 0.4 }); }
+  splash(v = 3) {
+    const k = Math.min(1, v / 8);
+    this.noise(0.5 + k * 0.4, { freq: 900 + k * 700, q: 0.7, vol: 0.18 + k * 0.22 });
+    this.noise(0.25, { freq: 2600, q: 1.2, vol: 0.08 + k * 0.1, at: 0.04 });
+    [1, 2, 3].forEach(i => this.tone(500 + Math.random() * 600, 0.12, { vol: 0.03, at: 0.05 + i * 0.07, slide: 1.8, verb: 0.2 }));
+  }
+  clang() { this.tone(1240, 0.7, { type: 'triangle', vol: 0.12, verb: 0.5 }); this.tone(1873, 0.5, { vol: 0.06, at: 0.01 }); this.noise(0.08, { freq: 4000, vol: 0.2 }); }
+  slam() { this.tone(60, 0.5, { vol: 0.35, slide: 0.6 }); this.noise(0.3, { freq: 300, vol: 0.25, type: 'lowpass' }); }
+  gateOpen() { this.tone(220, 0.25, { type: 'square', vol: 0.04, slide: 1.5 }); this.noise(0.9, { freq: 180, q: 0.6, vol: 0.18, at: 0.05, type: 'lowpass' }); }
+  poof() { this.noise(0.4, { freq: 1200, q: 0.5, vol: 0.12 }); this.tone(440, 0.25, { vol: 0.05, slide: 1.6 }); }
   click() { this.tone(1800, 0.05, { vol: 0.06, verb: 0 }); }
   // 和音階（陰音階）で、つま弾きのような静かな音楽
   tick() {
