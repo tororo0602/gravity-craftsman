@@ -30,6 +30,11 @@ try {
 const persist = () => { try { localStorage.setItem(SAVE_KEY, JSON.stringify(save)); } catch (e) { } };
 
 // ---------- 描画の土台 ----------
+// 細い光沢の照り返しが半精度の上限(65504)を超えて無限大/NaNになり、
+// 高画質の後処理で黒い点や四角に化けるのを、材質の出力の段階で止める
+THREE.ShaderChunk.opaque_fragment = THREE.ShaderChunk.opaque_fragment.replace(
+  'gl_FragColor = vec4( outgoingLight, diffuseColor.a );',
+  'outgoingLight = any( isnan( outgoingLight ) ) ? vec3( 0.0 ) : clamp( outgoingLight, 0.0, 64.0 );\ngl_FragColor = vec4( outgoingLight, diffuseColor.a );');
 const canvas = $('c');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -93,8 +98,9 @@ const SanitizeShader = {
   fragmentShader: `uniform sampler2D tDiffuse; varying vec2 vUv;
     void main(){
       vec4 c = texture2D(tDiffuse, vUv);
-      bool ok = c.r > -1e6 && c.r < 1e6 && c.g > -1e6 && c.g < 1e6 && c.b > -1e6 && c.b < 1e6;
-      gl_FragColor = ok ? vec4(clamp(c.rgb, 0.0, 48.0), c.a) : vec4(0.0, 0.0, 0.0, 1.0);
+      // NaN だけ 0、無限大は明るい上限に寄せる（黒にしない）
+      vec3 v = any(isnan(c.rgb)) ? vec3(0.0) : clamp(c.rgb, 0.0, 48.0);
+      gl_FragColor = vec4(v, 1.0);
     }`,
 };
 
